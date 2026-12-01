@@ -68,7 +68,19 @@ class EmbeddedPostgres:
             check=True, capture_output=True, text=True,
         )
         self._wait()
-        self.create_db("gsns")
+        self._ensure_db("gsns")
+
+    def _ensure_db(self, name: str):
+        import subprocess
+
+        out = subprocess.run(
+            [self._exe("psql"), "-h", "127.0.0.1", "-p", str(self.port),
+             "-U", "postgres", "-d", "postgres", "-tAc",
+             f"SELECT 1 FROM pg_database WHERE datname='{name}'"],
+            check=True, capture_output=True, text=True,
+        )
+        if out.stdout.strip() != "1":
+            self.create_db(name)
 
     def _wait(self, timeout=30):
         deadline = time.time() + timeout
@@ -100,6 +112,27 @@ class EmbeddedPostgres:
             check=False, capture_output=True, text=True,
         )
 
+    def restart(self, timeout=30):
+        """Clean stop + start of the same cluster (data directory kept)."""
+        self.stop("fast")
+        self.start()
+        self._wait(timeout)
+
+    def wait_until_down(self, timeout=20):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not self._port_open():
+                return
+            time.sleep(0.1)
+        raise RuntimeError(f"postgres {self.name} did not stop")
+
+    def _port_open(self) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=0.5):
+                return True
+        except OSError:
+            return False
+
     def kill(self):
         import os
         import signal
@@ -130,6 +163,7 @@ class Server:
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self._engine = None
+        self.app = None
 
     @property
     def base_url(self) -> str:
@@ -137,13 +171,13 @@ class Server:
 
     def start(self):
         self._engine = db.make_engine(self.db_url)
-        app = create_app(
+        self.app = create_app(
             role=self.role,
             engine=self._engine,
             peer_url=self.peer_url,
             site_name=self.role,
         )
-        config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="warning")
+        config = uvicorn.Config(self.app, host="127.0.0.1", port=self.port, log_level="warning")
         self._server = uvicorn.Server(config)
         self._thread = threading.Thread(target=self._server.run, daemon=True)
         self._thread.start()
@@ -168,6 +202,7 @@ class Server:
         self._server = None
         self._thread = None
         self._engine = None
+        self.app = None
 
     def client(self) -> httpx.Client:
         return httpx.Client(base_url=self.base_url, timeout=20.0)

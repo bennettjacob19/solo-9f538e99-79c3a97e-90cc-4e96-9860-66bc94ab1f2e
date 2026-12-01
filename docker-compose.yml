@@ -74,6 +74,10 @@ services:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@pg-new:5432/gsns_new
       PEER_BASE_URL: http://old:8000
       PORT: "8000"
+      # Process-local negative cache for GET /api/releases/{serial} 404s.
+      # TTL 0 (or NEGATIVE_CACHE_MAX_ENTRIES=0) disables the cache.
+      NEGATIVE_CACHE_TTL: "2.0"
+      NEGATIVE_CACHE_MAX_ENTRIES: "4096"
     ports:
       - "8002:8000"
     depends_on:

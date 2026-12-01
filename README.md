@@ -41,15 +41,19 @@
 app/
   db.py            SQLAlchemy Core、schema、事务/重试辅助、事件日志
   numbering.py     编号协议（配置 / 发号 / 封段 / 收尾号 / 幂等）
+  negative_cache.py 新站 GET 404 进程内负缓存（TTL + 容量上限 + epoch 准入）
   instance_app.py  FastAPI 应用工厂 + HTTP 交接 + 中间件
   docs.html        /docs 操作面板（内联 CSS/JS）
   ui.py            /docs 渲染
 drills/
   labctl.py        无 Docker 环境下的两套 PostgreSQL + 两个 uvicorn 实验台
   run_drills.py    断联 / 封段 / 重启 演练（可跑 compose 或 lab）
+  demo_negative_cache.py 经原 HTTP API 演示 404 负缓存（compose 或 lab）
 tests/
   harness.py       进程内起两套真实 PG + 两个真实 uvicorn
   test_numbering.py 19 个端到端用例
+  test_negative_cache_unit.py 负缓存单元测试（假时钟，确定性 TTL/LRU/并发）
+  test_negative_cache_api.py 负缓存端到端测试（查库次数/慢查交错/出错/容量）
 docker-compose.yml / Dockerfile / Makefile / requirements*.txt
 ```
 
@@ -84,6 +88,27 @@ docker-compose.yml / Dockerfile / Makefile / requirements*.txt
 未提供时服务端按请求生成（`X-Request-Id` 派生），保证服务端内部重试
 （序列化失败 / 瞬时断库）不会为同一请求发两个号。客户端自己的 HTTP 重试应带
 自己的 key，重放会返回原号并标记 `idempotent_replay: true`。
+
+**新站 GET 的 404 负缓存。** 值班员等一笔发布入库时会反复查同一个未发流水号，
+每次都打主键查询。新站（接收端，单进程单 worker 部署）在进程内为
+`GET /api/releases/{serial}` 加了一个只缓存 **404** 的短 TTL 负缓存
+（`app/negative_cache.py`）：
+
+- 命中缓存直接回 404，不读 `releases` 表；响应头 `X-Negative-Cache: HIT` 标识，
+  首次未命中回库为 `MISS`，查询期间有发号提交导致 404 不应缓存时为 `STALE`。
+  响应体与状态码与原接口完全一致。
+- 每次发号事务**提交后**，进程内单调递增的 epoch 加一，并显式弹出刚发出的号。
+  epoch 只用于**准入**：一次查询在取快照前记下 epoch，返回 404 准备入缓存时若
+  epoch 已变，说明查询期间有发号提交，这条「迟到 404」被拒绝入缓存（`STALE`），
+  下一次请求回库即可看到已提交的发布。
+- 发其他号不会让无关流水号的缓存失效：已缓存的其他号只受自身 TTL 约束
+  （它们确实仍不存在），所以「发出别的号，这条缓存仍可用」。
+- 容量有硬上限（默认 4096，LRU 淘汰）+ TTL（默认 2 秒），可经环境变量
+  `NEGATIVE_CACHE_TTL` / `NEGATIVE_CACHE_MAX_ENTRIES` 调整，任一置 0 即关闭。
+- 只缓存负结果；查到行永远回库，不存在正结果陈旧问题。查库抛错不缓存、不转换，
+  仍走原有 `OperationalError` 处理器返回 503 `database_unavailable`。
+- 正确性依赖「一站一进程、所有写都经过本进程」这一部署约束（见 Dockerfile 的
+  单 uvicorn worker）。旧站不启用该缓存，行为不变。
 
 **断联语义。** 交接时对端不可达 → 封段**已提交**，接口返回 `503
 handover_pending` 并附带待交付尾号；旧库此时已停发，新库继续发段外号。重连后
@@ -145,9 +170,10 @@ python3 drills/labctl.py restart old
 ### 3.3 测试与演练
 
 ```bash
-python3 -m pytest                    # 19 个端到端用例，约 45s
+python3 -m pytest                    # 38 个用例（19 编号 + 10 负缓存单元 + 9 负缓存端到端）
 python3 drills/run_drills.py --lab   # 断联/封段/重启演练，54 项检查
 python3 drills/run_drills.py         # 对 docker compose 部署（默认端口 8001/8002）
+python3 drills/demo_negative_cache.py --lab   # 404 负缓存原 API 演示（compose 去掉 --lab）
 ```
 
 `run_drills.py` 每个演练都从空号段开始（`--keep` 可共用号段），最后在**有数据**
@@ -163,14 +189,31 @@ python3 drills/run_drills.py         # 对 docker compose 部署（默认端口 
 
 ```
 $ python3 -m pytest
-19 passed in 43.44s
+38 passed in 53.43s
 ```
 
 覆盖：双端发号、断联双端各自发号、封段口径、封段与并发写交错、
 完整交接、封段后交付失败再重连、封段后未收录窗口、任一端重启后重试、
 重启后尾号续发、号段耗尽拒绝、幂等键、reserve=0、reserve=全长、
 两端区间不一致拒绝交接、无尾号封段通知、段外号与尾号交错不重号、
-事件日志、`/docs` 与 OpenAPI 可访问。
+事件日志、`/docs` 与 OpenAPI 可访问；以及 404 负缓存的 TTL/LRU/并发单元
+行为，和查库次数、发其他号缓存仍可用、提交后可见（含后到尾号）、
+慢查与发号交错不污染缓存、查库出错仍报 503、容量上限、旧站不启用等端到端行为。
+
+### 4.1.1 404 负缓存实测（lab 两进程两库，等价 compose 布线）
+
+`drills/demo_negative_cache.py --lab` 全部检查通过；另以 SQLAlchemy 游标事件
+精确计数（不依赖 pg_stat 异步刷新）实测：
+
+| 场景 | 实测结果 |
+| --- | --- |
+| 1 秒内连查同一未发号 10 次 | 1 次 `MISS` + 9 次 `HIT`，耗时约 30ms，`releases` 表**只读 1 次** |
+| 发出另一个号 | 被查号的 404 仍 `HIT`（缓存可用）；刚发出的号立即 200，绝不回缓存 404 |
+| 发号事务提交后新请求 | 该号返回 200；用后到尾号发号同样立即可见 |
+| 慢查（快照在提交前）与发号交错 | 发号约 27~30ms 完成、不等待慢查；迟到 404 标 `STALE` 不入缓存；其后请求 200 |
+| 停掉新库后查询 | 返回 503 `database_unavailable`，错误不被缓存；库恢复后回到 404/200 原语义 |
+| 容量上限 | 超过 `NEGATIVE_CACHE_MAX_ENTRIES` 后 LRU 淘汰，条目数恒等于上限 |
+| TTL 到期 | 约 2s 后旧 404 失效，下次请求重新回库（`MISS`） |
 
 ### 4.2 演练脚本
 
@@ -217,3 +260,7 @@ $ python3 drills/run_drills.py --lab
 - **单库高可用**：compose 用单实例 PostgreSQL；生产应换托管/主备，协议不受影响。
 - 沙箱内无法运行 Docker，因此 compose 只做了结构与配置校验；实际进程级演练
   用等价的 `labctl.py` 完成（同样是两个独立 PostgreSQL + 两个独立进程）。
+- **404 负缓存是进程内的**：其正确性依赖单 worker 单进程、且本站数据库的写
+  都经过该进程。若将来把同一站点扩成多进程/多 worker，或允许从旁路直接写库，
+  进程内缓存无法感知这些提交，需要改为共享失效（如 PG LISTEN/NOTIFY）或直接
+  关闭（`NEGATIVE_CACHE_TTL=0`）；TTL 只是把这种拓扑下的陈旧窗口限制在秒级。

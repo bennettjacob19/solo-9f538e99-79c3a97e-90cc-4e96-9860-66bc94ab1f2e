@@ -27,10 +27,20 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from . import db, numbering
+from .negative_cache import (
+    DEFAULT_MAX_ENTRIES,
+    DEFAULT_TTL_SECONDS,
+    NegativeReleaseCache,
+)
 from .ui import render_docs
 from .numbering import Conflict, NumberingError, PeerUnavailable
 
 MAX_ATTEMPTS = 6
+
+# Header added (new site only) so operators and the drill scripts can see
+# whether a 404 came from the negative cache without changing the response
+# body or status code of the original API.
+NEG_CACHE_HEADER = "X-Negative-Cache"
 
 
 class CreateRelease(BaseModel):
@@ -82,6 +92,17 @@ def create_app(
     eng = engine or db.make_engine()
     peer = peer_url or os.environ.get("PEER_BASE_URL")
 
+    # Process-local negative cache for repeated GET 404s.  It is only
+    # meaningful for the single-process-per-site deployment and the task
+    # targets the receiving (new) site; the legacy site keeps its original
+    # always-hit-the-database behaviour.  A ttl/capacity of 0 disables it.
+    neg_cache: NegativeReleaseCache | None = None
+    if not control:
+        ttl = float(os.environ.get("NEGATIVE_CACHE_TTL", DEFAULT_TTL_SECONDS))
+        max_entries = int(os.environ.get("NEGATIVE_CACHE_MAX_ENTRIES", DEFAULT_MAX_ENTRIES))
+        if ttl > 0 and max_entries > 0:
+            neg_cache = NegativeReleaseCache(ttl_seconds=ttl, max_entries=max_entries)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         # Schema bootstrap is done on startup (not at import) so that building
@@ -108,6 +129,12 @@ def create_app(
     )
     app.state.engine = eng
     app.state.role = role
+    app.state.neg_cache = neg_cache
+    # Test seam: when set, called as slow_read(serial) right before the
+    # releases-table lookup in GET /api/releases/{serial}.  None in
+    # production; the self-tests use it to hold a query across a publish
+    # commit.  It must never be set from the HTTP API.
+    app.state.slow_read = None
 
     @app.get("/docs", include_in_schema=False, response_class=HTMLResponse)
     def docs():
@@ -222,6 +249,13 @@ def create_app(
                 control=control,
             )
         )
+        if neg_cache is not None:
+            # The transaction is committed at this point.  Pop the issued
+            # serial and move the epoch so any 404 verdict produced before
+            # this commit becomes unusable; other serials' cached 404s stay
+            # valid (they are still absent).
+            neg_cache.invalidate(result["serial"])
+            neg_cache.bump_epoch()
         return {"site": site, **result}
 
     @app.get("/api/releases", summary="List published records (newest first)")
@@ -231,6 +265,42 @@ def create_app(
 
     @app.get("/api/releases/{serial}", summary="Look up one published serial")
     def get_release(serial: int):
+        # New-site fast path: reuse a still-valid "not found" verdict instead
+        # of reading the releases table.  Only 404s are cached; hits, misses
+        # and database errors keep the original behaviour.
+        if neg_cache is not None:
+            cached = neg_cache.get(serial)
+            if cached is not None:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "not_found", "message": f"serial {serial} not found"},
+                    headers={NEG_CACHE_HEADER: "HIT"},
+                )
+            # Epoch observed *before* the query; remember_404 refuses to
+            # store the verdict if a publish commits before we get back.
+            epoch_before = neg_cache.current_epoch()
+            slow_read = app.state.slow_read
+            if slow_read is not None:
+                slow_read(serial)
+            with db.read_tx(eng) as conn:
+                row = db.get_release(conn, serial)
+            if row is not None:
+                return JSONResponse(
+                    content={"site": site, **row},
+                    headers={NEG_CACHE_HEADER: "MISS"},
+                )
+            if neg_cache.remember_404(serial, epoch_before):
+                cache_state = "MISS"
+            else:
+                # A publish committed while the query was in flight; never
+                # cache this potentially late 404 -- the next request reads.
+                cache_state = "STALE"
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "not_found", "message": f"serial {serial} not found"},
+                headers={NEG_CACHE_HEADER: cache_state},
+            )
+
         with db.read_tx(eng) as conn:
             row = db.get_release(conn, serial)
             if row is None:
